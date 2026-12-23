@@ -1,4 +1,5 @@
 name: Build PolySEM
+# Accepts the original fixed-source ZIP or a complete extracted project.
 permissions:
   contents: read
 
@@ -57,62 +58,115 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Locate and verify the PolySEM source
+      - name: Check the PolySEM folder or unpack the existing source ZIP
         id: source
         working-directory: .
         shell: python
         run: |
-          import os, re, shutil
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
+          import os, re, shutil, tempfile, zipfile
+
           root = Path.cwd()
           dest = root / "ci-source"
-          # Prefer this folder even when an old source archive or checkout is present.
-          src = root / "PolySEM-Source"
-          if not src.is_dir():
-              wrapped = [p/"PolySEM-Source" for p in root.iterdir() if p.is_dir() and (p/"PolySEM-Source").is_dir()]
-              candidates = wrapped or [root] + [p for p in root.iterdir() if p.is_dir()]
-              found = [d for d in candidates if (d/"polysem_app.py").is_file() and (d/"tests/test_close.py").is_file()]
-              if len(found) != 1:
-                  raise SystemExit("Upload one extracted PolySEM-Source folder to the top level of your PolySEM repository.")
-              src = found[0]
-          print("Source directory:", src)
-          required = [
-              "polysem_app.py", "ui_source.html", "requirements.txt", "tools/build_ui.py",
-              "packaging/app_smoke_test.py", "packaging/build_app.py", "packaging/ui_demo.json",
-              "packaging/requirements-win.txt", "packaging/requirements-mac.txt",
-              "packaging/polysem.iss", "packaging/polysem.ico", "packaging/PolySEM.icns",
-              "packaging/mac_packages.sh", "packaging/mac-scripts/postinstall",
-              "packaging/README_win.txt", "packaging/READ ME FIRST (mac).txt",
-              "tests/test_beta.py", "tests/test_release.py", "tests/test_close.py",
-              "tests/test_smoke.py", "tests/test_regression.py",
-          ]
-          required.extend([
-              "polysem/__init__.py", "polysem/app.py", "polysem/cb.py",
-              "polysem/cta.py", "polysem/guidelines.py", "polysem/hoc.py",
-              "polysem/imports.py", "polysem/mediation.py", "polysem/mga.py",
-              "polysem/moderation.py", "polysem/multilevel.py", "polysem/pls.py",
-              "polysem/progress.py", "polysem/purify.py", "polysem/release_channel.py",
-              "polysem/runner.py", "polysem/samplesize.py", "polysem/screening.py",
-              "polysem/updates.py",
-          ])
-          required.extend([
-              "examples/missing_and_weak_items.csv", "examples/multilevel_teams.csv", "examples/sample.csv",
-              "examples/third_order_service.csv",
-          ])
-          missing = [f for f in required if not (src/f).is_file() or (src/f).stat().st_size == 0]
-          if missing:
-              for f in missing:
-                  print("::error::Missing or empty file: "+f)
-              raise SystemExit("Incomplete PolySEM folder. Re-upload the complete extracted folder.")
-          dest.mkdir()
-          for name in ("polysem", "packaging", "tools", "tests", "examples"):
-              shutil.copytree(src/name, dest/name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "legacy_linux_build", "legacy_linux_build.zip"))
-          for name in ("polysem_app.py", "ui_source.html", "requirements.txt"):
-              shutil.copy2(src/name, dest/name)
-          version = re.search(r'__version__ = "([0-9.]+)"', (dest/"polysem/__init__.py").read_text(encoding="utf-8")).group(1)
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8", newline="\n") as out:
-              print("RELEASE="+version, file=out)
-          print("Preparing PolySEM", version)
+          report = root / "source-check.txt"
+          report.write_text("PolySEM source check\n", encoding="utf-8")
+
+          def log(line):
+              print(line, flush=True)
+              with report.open("a", encoding="utf-8") as f:
+                  print(line, file=f)
+
+          required = """
+          polysem_app.py ui_source.html requirements.txt tools/build_ui.py
+          packaging/app_smoke_test.py packaging/build_app.py packaging/ui_demo.json
+          packaging/requirements-win.txt packaging/requirements-mac.txt
+          packaging/polysem.iss packaging/polysem.ico packaging/PolySEM.icns
+          packaging/mac_packages.sh packaging/mac-scripts/postinstall packaging/README_win.txt
+          tests/test_beta.py tests/test_release.py tests/test_close.py tests/test_smoke.py tests/test_regression.py
+          polysem/__init__.py polysem/app.py polysem/cb.py polysem/cta.py polysem/guidelines.py
+          polysem/hoc.py polysem/imports.py polysem/mediation.py polysem/mga.py polysem/moderation.py
+          polysem/multilevel.py polysem/pls.py polysem/progress.py polysem/purify.py polysem/release_channel.py
+          polysem/runner.py polysem/samplesize.py polysem/screening.py polysem/updates.py
+          examples/missing_and_weak_items.csv examples/multilevel_teams.csv examples/sample.csv
+          examples/third_order_service.csv
+          """.split() + ["packaging/READ ME FIRST (mac).txt", "packaging/entitlements.plist"]
+
+          def check_folder(folder):
+              missing = [key for key in required if not (folder/key).is_file() or not (folder/key).stat().st_size]
+              if missing:
+                  log("Incomplete folder " + str(folder.relative_to(root)) + ". Missing or empty: " + ", ".join(missing))
+                  return False
+              return True
+
+          def project_from_zip(archive, tmp):
+              log("Checking archive " + archive.name)
+              with zipfile.ZipFile(archive) as z:
+                  entries = z.infolist()
+                  if len(entries) > 5000 or sum(e.file_size for e in entries) > 100 * 1024 * 1024:
+                      raise ValueError("Unexpected source ZIP size")
+                  # Only extract files inside the selected project, never its embedded workflow.
+                  hits = [e.filename for e in entries if PurePosixPath(e.filename).name == "polysem_app.py"]
+                  if len(hits) != 1:
+                      raise ValueError("Expected a single polysem_app.py in the source archive")
+                  prefix = hits[0][:-len("polysem_app.py")]
+                  copied = set()
+                  for item in entries:
+                      if item.is_dir() or not item.filename.startswith(prefix):
+                          continue
+                      key = item.filename[len(prefix):]
+                      if "\\" in key or ":" in key or any(part in ("", ".", "..") for part in key.split("/")):
+                          raise ValueError("Unexpected path in ZIP")
+                      if key not in required and not key.startswith(("polysem/","tests/","examples/","tools/","packaging/")):
+                          continue
+                      if key.startswith("packaging/legacy_linux_build") or "__pycache__" in key:
+                          continue
+                      target = tmp / key
+                      if not target.resolve().is_relative_to(tmp.resolve()) or key.casefold() in copied:
+                          raise ValueError("Invalid or duplicate file in ZIP")
+                      copied.add(key.casefold())
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with z.open(item) as src, target.open("xb") as dst:
+                          shutil.copyfileobj(src, dst)
+                  missing = [key for key in required if not (tmp/key).is_file() or not (tmp/key).stat().st_size]
+                  if missing:
+                      raise ValueError("Source ZIP missing: " + ", ".join(missing))
+              return tmp
+
+          def stage():
+              # Never combine a partial web upload with an archive from another revision.
+              folders = [root/"PolySEM-Source", root/"PolySEM-GitHub"/"PolySEM-Source", root]
+              folders.extend(sorted(p.parent for p in root.glob("*/polysem_app.py")))
+              selected = next((p for p in dict.fromkeys(folders) if p.is_dir() and check_folder(p)), None)
+              with tempfile.TemporaryDirectory() as tmp:
+                  if selected is None:
+                      old = root/"PolySEM-1.0.0-fixed-source.zip"
+                      archives = [old] if old.is_file() else sorted(
+                          p for p in root.iterdir() if p.is_file() and
+                          re.fullmatch(r"PolySEM(?:-GitHub|-1\.0\.0-fixed-source)(?:\s*\(\d+\))?\.zip", p.name, re.I))
+                      if len(archives) != 1:
+                          raise ValueError("Need one complete PolySEM-Source folder or PolySEM-1.0.0-fixed-source.zip at the top level.")
+                      selected = project_from_zip(archives[0], Path(tmp))
+                      label = "archive " + archives[0].name
+                  else:
+                      label = "folder " + str(selected.relative_to(root))
+                  log("Using complete project from " + label)
+                  dest.mkdir()
+                  for name in ("polysem", "packaging", "tools", "tests", "examples"):
+                      shutil.copytree(selected/name, dest/name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "legacy_linux_build*"))
+                  for name in ("polysem_app.py", "ui_source.html", "requirements.txt"):
+                      shutil.copy2(selected/name, dest/name)
+              match = re.search(r'__version__ = "(\d+\.\d+\.\d+)"', (dest/"polysem/__init__.py").read_text(encoding="utf-8"))
+              if not match:
+                  raise ValueError("Cannot read the release version in polysem/__init__.py")
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8", newline="\n") as out:
+                  print("RELEASE="+match[1], file=out)
+              log("Verified PolySEM " + match[1] + " and all " + str(len(required)) + " required source files.")
+
+          try:
+              stage()
+          except Exception as error:
+              log("Source failure: " + type(error).__name__ + " - " + str(error))
+              raise
 
       - name: Ensure Windows installer compiler is available
         id: compiler
@@ -308,6 +362,7 @@ jobs:
           node -e 'const steps=JSON.parse(process.env.STEPS_JSON); for(const [key,s] of Object.entries(steps)) console.log(key, s.outcome)' > build-diagnostics.txt
           echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> build-diagnostics.txt
           echo "Open the first failed step in this job for the exact error. Do not distribute packages from a failed job." >> build-diagnostics.txt
+          if [ -f source-check.txt ]; then cat source-check.txt >> build-diagnostics.txt; fi
           cat build-diagnostics.txt >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build diagnostics
