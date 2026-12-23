@@ -4,7 +4,20 @@ permissions:
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Choose the platform to build
+        required: true
+        default: Windows
+        type: choice
+        options:
+          - Windows
+          - Mac Apple Silicon
+          - Mac Intel
+          - Both Macs
+          - All
   push:
+    branches: [main, master]
 
 jobs:
   build:
@@ -15,17 +28,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15          # Apple Silicon (M1, M2, M3, M4 ...)
-            kind: mac
-            label: AppleSilicon
-          - os: macos-15-intel    # Intel Macs
-            kind: mac
-            label: Intel
-          - os: windows-latest
-            kind: win
-            label: Windows
-    runs-on: ${{ matrix.os }}
+        # A push runs just Windows so a Mac runner shortage does not delay it.
+        label: >-
+          ${{ fromJSON(
+          inputs.target == 'All' && '["Windows","AppleSilicon","Intel"]' ||
+          inputs.target == 'Both Macs' && '["AppleSilicon","Intel"]' ||
+          inputs.target == 'Mac Apple Silicon' && '["AppleSilicon"]' ||
+          inputs.target == 'Mac Intel' && '["Intel"]' ||
+          '["Windows"]') }}
+    runs-on: ${{ matrix.label == 'AppleSilicon' && 'macos-15' || matrix.label == 'Intel' && 'macos-15-intel' || 'windows-latest' }}
     name: ${{ matrix.label }}
     env:
       PYTHONUTF8: "1"
@@ -51,40 +62,53 @@ jobs:
         working-directory: .
         shell: python
         run: |
-          import os, re, shutil, tempfile, zipfile
+          import os, re, shutil
           from pathlib import Path
           root = Path.cwd()
           dest = root / "ci-source"
-          archives = [f for f in root.iterdir() if f.is_file() and
-                      re.fullmatch(r"polysem.*fixed-source(?:\s*\(\d+\))?\.zip", f.name, re.I)]
-          if len(archives) > 1:
-              raise SystemExit("Keep just one corrected PolySEM source ZIP at repository root.")
-          with tempfile.TemporaryDirectory() as tmp:
-              base = root
-              if archives:
-                  print("Using the corrected archive", archives[0].name)
-                  base = Path(tmp)
-                  with zipfile.ZipFile(archives[0]) as z:
-                      for item in z.infolist():
-                          target = (base / item.filename).resolve()
-                          if not target.is_relative_to(base.resolve()) or "\\" in item.filename:
-                              raise SystemExit("Unexpected path in source ZIP")
-                      z.extractall(base)
-              candidates = [base] + [d for d in base.iterdir() if d.is_dir()]
+          # Prefer this folder even when an old source archive or checkout is present.
+          src = root / "PolySEM-Source"
+          if not src.is_dir():
+              wrapped = [p/"PolySEM-Source" for p in root.iterdir() if p.is_dir() and (p/"PolySEM-Source").is_dir()]
+              candidates = wrapped or [root] + [p for p in root.iterdir() if p.is_dir()]
               found = [d for d in candidates if (d/"polysem_app.py").is_file() and (d/"tests/test_close.py").is_file()]
               if len(found) != 1:
-                  raise SystemExit("Upload PolySEM-1.0.0-fixed-source.zip at repository root or commit one complete corrected source tree.")
+                  raise SystemExit("Upload one extracted PolySEM-Source folder to the top level of your PolySEM repository.")
               src = found[0]
-              for name in ["polysem", "packaging", "tools", "tests", "examples", "polysem_app.py", "ui_source.html", "requirements.txt"]:
-                  if not (src/name).exists():
-                      raise SystemExit("Missing "+name+". Upload the complete source ZIP.")
-              dest.mkdir()
-              for name in ["polysem", "packaging", "tools", "tests", "examples", "validation", "polysem_app.py", "ui_source.html", "requirements.txt"]:
-                  f = src/name
-                  if f.is_dir():
-                      shutil.copytree(f, dest/name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-                  elif f.is_file():
-                      shutil.copy2(f, dest/name)
+          print("Source directory:", src)
+          required = [
+              "polysem_app.py", "ui_source.html", "requirements.txt", "tools/build_ui.py",
+              "packaging/app_smoke_test.py", "packaging/build_app.py", "packaging/ui_demo.json",
+              "packaging/requirements-win.txt", "packaging/requirements-mac.txt",
+              "packaging/polysem.iss", "packaging/polysem.ico", "packaging/PolySEM.icns",
+              "packaging/mac_packages.sh", "packaging/mac-scripts/postinstall",
+              "packaging/README_win.txt", "packaging/READ ME FIRST (mac).txt",
+              "tests/test_beta.py", "tests/test_release.py", "tests/test_close.py",
+              "tests/test_smoke.py", "tests/test_regression.py",
+          ]
+          required.extend([
+              "polysem/__init__.py", "polysem/app.py", "polysem/cb.py",
+              "polysem/cta.py", "polysem/guidelines.py", "polysem/hoc.py",
+              "polysem/imports.py", "polysem/mediation.py", "polysem/mga.py",
+              "polysem/moderation.py", "polysem/multilevel.py", "polysem/pls.py",
+              "polysem/progress.py", "polysem/purify.py", "polysem/release_channel.py",
+              "polysem/runner.py", "polysem/samplesize.py", "polysem/screening.py",
+              "polysem/updates.py",
+          ])
+          required.extend([
+              "examples/missing_and_weak_items.csv", "examples/multilevel_teams.csv", "examples/sample.csv",
+              "examples/third_order_service.csv",
+          ])
+          missing = [f for f in required if not (src/f).is_file() or (src/f).stat().st_size == 0]
+          if missing:
+              for f in missing:
+                  print("::error::Missing or empty file: "+f)
+              raise SystemExit("Incomplete PolySEM folder. Re-upload the complete extracted folder.")
+          dest.mkdir()
+          for name in ("polysem", "packaging", "tools", "tests", "examples"):
+              shutil.copytree(src/name, dest/name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "legacy_linux_build", "legacy_linux_build.zip"))
+          for name in ("polysem_app.py", "ui_source.html", "requirements.txt"):
+              shutil.copy2(src/name, dest/name)
           version = re.search(r'__version__ = "([0-9.]+)"', (dest/"polysem/__init__.py").read_text(encoding="utf-8")).group(1)
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8", newline="\n") as out:
               print("RELEASE="+version, file=out)
@@ -92,7 +116,7 @@ jobs:
 
       - name: Ensure Windows installer compiler is available
         id: compiler
-        if: matrix.kind == 'win'
+        if: matrix.label == 'Windows'
         shell: pwsh
         run: |
           if (-not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
@@ -104,37 +128,45 @@ jobs:
           }
       - name: Install the build tools
         id: tools
-        run: python -m pip install --upgrade pip "pyinstaller==6.22.3"
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller==6.22.3"
 
       - name: Install PolySEM's packages (Mac)
         id: mac_deps
-        if: matrix.kind == 'mac'
+        if: matrix.label != 'Windows'
         run: bash packaging/mac_packages.sh
 
       - name: Install PolySEM's packages (Windows)
         id: win_deps
-        if: matrix.kind == 'win'
+        if: matrix.label == 'Windows'
         run: python -m pip install -r packaging/requirements-win.txt
 
       - name: Check the release configuration
         id: config
         shell: bash
         run: |
-          if [ -z "$POLYSEM_UPDATE_REPO" ]; then echo "::warning::Set POLYSEM_UPDATE_REPO to enable update notifications in this build."; fi
+          if [ -z "$POLYSEM_UPDATE_REPO" ]; then echo "Building without a public update channel."; fi
           python tools/build_ui.py
-      - name: Run the tests
-        id: tests
-        shell: bash
-        run: |
-          python tests/test_smoke.py
-          python tests/test_regression.py
-          python tests/test_beta.py
-          python tests/test_release.py
-          python tests/test_close.py
+      - name: Check Save, Cancel and recovery
+        id: test_close
+        run: python tests/test_close.py
+      - name: Check imports, exports and updates
+        id: test_release
+        run: python tests/test_release.py
+      - name: Check project storage and cancellation
+        id: test_beta
+        run: python tests/test_beta.py
+      - name: Run regression tests
+        id: test_regression
+        run: python tests/test_regression.py
+      - name: Check statistical methods
+        id: test_smoke
+        run: python tests/test_smoke.py
 
       - name: Load the Apple Developer ID certificate (only when you added it as a secret)
         id: cert
-        if: matrix.kind == 'mac' && env.HAS_CERT == 'true'
+        if: matrix.label != 'Windows' && env.HAS_CERT == 'true'
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
@@ -161,7 +193,7 @@ jobs:
       - name: Start the built app and analyse data with it (Mac, from the disk image)
         id: mac_smoke
         timeout-minutes: 10
-        if: matrix.kind == 'mac'
+        if: matrix.label != 'Windows'
         run: |
           hdiutil attach "dist/PolySEM-${{ env.RELEASE }}-mac-${{ matrix.label }}.dmg" -nobrowse -mountpoint /tmp/psdmg
           trap 'hdiutil detach /tmp/psdmg' EXIT
@@ -170,33 +202,8 @@ jobs:
       - name: Start the built app and analyse data with it (Windows)
         id: win_smoke
         timeout-minutes: 10
-        if: matrix.kind == 'win'
+        if: matrix.label == 'Windows'
         run: python packaging/app_smoke_test.py "dist/PolySEM/PolySEM.exe"
-
-      - name: Keep the Mac installers
-        id: mac_files
-        if: matrix.kind == 'mac'
-        uses: actions/upload-artifact@v7
-        with:
-          name: PolySEM-${{ env.RELEASE }}-mac-${{ matrix.label }}
-          compression-level: 0
-          if-no-files-found: error
-          path: |
-            ci-source/dist/PolySEM-${{ env.RELEASE }}-mac-${{ matrix.label }}.dmg
-            ci-source/dist/PolySEM-${{ env.RELEASE }}-mac-${{ matrix.label }}.pkg
-            ci-source/dist/mac-${{ matrix.label }}-min-macos.txt
-
-      - name: Keep the Windows installer and portable ZIP
-        id: win_files
-        if: matrix.kind == 'win'
-        uses: actions/upload-artifact@v7
-        with:
-          name: PolySEM-${{ env.RELEASE }}-Windows
-          compression-level: 0
-          if-no-files-found: error
-          path: |
-            ci-source/dist/PolySEM-${{ env.RELEASE }}-Setup-windows.exe
-            ci-source/dist/PolySEM-${{ env.RELEASE }}-windows-portable.zip
 
       - name: Confirm the complete set of packages exists
         id: packages
@@ -214,9 +221,34 @@ jobs:
                   raise SystemExit(f"Missing {file}. Check the compiler and packaging steps.")
               print(file, file.stat().st_size)
 
+      - name: Keep the Mac installers
+        id: mac_files
+        if: matrix.label != 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: PolySEM-${{ env.RELEASE }}-mac-${{ matrix.label }}
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ci-source/dist/PolySEM-${{ env.RELEASE }}-mac-${{ matrix.label }}.dmg
+            ci-source/dist/PolySEM-${{ env.RELEASE }}-mac-${{ matrix.label }}.pkg
+            ci-source/dist/mac-${{ matrix.label }}-min-macos.txt
+
+      - name: Keep the Windows installer and portable ZIP
+        id: win_files
+        if: matrix.label == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: PolySEM-${{ env.RELEASE }}-Windows
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ci-source/dist/PolySEM-${{ env.RELEASE }}-Setup-windows.exe
+            ci-source/dist/PolySEM-${{ env.RELEASE }}-windows-portable.zip
+
       - name: Open the real app window (Mac)
         id: mac_window
-        if: matrix.kind == 'mac'
+        if: matrix.label != 'Windows'
         timeout-minutes: 3
         continue-on-error: true     # needs a desktop session on the build machine; the result is shown in the log
         run: |
@@ -225,7 +257,7 @@ jobs:
 
       - name: Open the real app window (Windows)
         id: win_window
-        if: matrix.kind == 'win'
+        if: matrix.label == 'Windows'
         timeout-minutes: 3
         continue-on-error: true
         run: python packaging/app_smoke_test.py "dist/PolySEM/PolySEM.exe" --window
@@ -233,10 +265,10 @@ jobs:
       - name: Verify Windows Setup installs and upgrades in place
         id: win_install
         timeout-minutes: 10
-        if: matrix.kind == 'win'
+        if: matrix.label == 'Windows'
         shell: pwsh
         run: |
-          $exe = (Resolve-Path "dist/PolySEM-$env:RELEASE-Setup-windows.exe").Path
+          $exe = (Resolve-Path ("dist/PolySEM-{0}-Setup-windows.exe" -f $env:RELEASE)).Path
           $dest = Join-Path $env:RUNNER_TEMP 'PolySEM-test'
           $params = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$dest`""
           $first = Start-Process -FilePath $exe -ArgumentList $params -Wait -PassThru
@@ -249,7 +281,7 @@ jobs:
       - name: Test the Mac package on the runner
         id: mac_install
         timeout-minutes: 10
-        if: matrix.kind == 'mac'
+        if: matrix.label != 'Windows'
         run: |
           sudo installer -pkg "dist/PolySEM-${{ env.RELEASE }}-mac-${{ matrix.label }}.pkg" -target /
           python packaging/app_smoke_test.py "/Applications/PolySEM.app/Contents/MacOS/PolySEM"
